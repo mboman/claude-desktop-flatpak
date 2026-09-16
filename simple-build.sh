@@ -1,5 +1,9 @@
 #!/bin/bash
 # Simple Flatpak build for Claude Desktop with bundled Electron
+# The .deb already ships its own Electron (currently v44) plus all runtime
+# resources (locales, tray icons, cowork helpers), so the full app tree from
+# the .deb is copied verbatim. The old separate Electron 32.2.0 zip is only
+# kept as a fallback for the legacy ../claude-desktop source layout.
 
 set -e
 
@@ -8,6 +12,8 @@ echo ""
 
 APP_ID="com.anthropic.Claude"
 RUNTIME_VERSION="24.08"
+# Only used for the legacy ../claude-desktop source layout (no .deb).
+# .deb-based builds use the Electron shipped inside the .deb itself.
 ELECTRON_VERSION="32.2.0"  # Latest stable as of Nov 2024
 FLATPAK_SCOPE="--user"
 
@@ -108,22 +114,28 @@ for a in data.get('assets', []):
         echo "✓ Claude .deb already downloaded: $CLAUDE_DEB_FILE"
     fi
 
-    # Extract with ar+tar (works on SteamOS where dpkg-deb is unavailable)
-    echo "  → Extracting $CLAUDE_DEB_FILE..."
-    rm -rf "$CLAUDE_WORK_DIR"
-    mkdir -p "$CLAUDE_WORK_DIR"
-    case "$CLAUDE_DEB_FILE" in
-        /*) DEB_ABS="$CLAUDE_DEB_FILE" ;;
-        *) DEB_ABS="$(pwd)/$CLAUDE_DEB_FILE" ;;
-    esac
-    (cd "$CLAUDE_WORK_DIR" && ar x "$DEB_ABS")
-    DATA_TAR="$(ls "$CLAUDE_WORK_DIR"/data.tar.* 2>/dev/null | head -1)"
-    if [ -z "$DATA_TAR" ]; then
-        echo "❌ Error: no data.tar.* found in $CLAUDE_DEB_FILE"
-        ls "$CLAUDE_WORK_DIR"
-        exit 1
+    # Extract with ar+tar (works on SteamOS where dpkg-deb is unavailable).
+    # Skipped when a previous extraction with intact markers is present.
+    _prev_asar="$(find "$CLAUDE_WORK_DIR/usr/lib" -path "*/resources/app.asar" 2>/dev/null | head -1)"
+    if [ -n "$_prev_asar" ] && [ -x "$(dirname "$(dirname "$_prev_asar")")/claude-desktop" ]; then
+        echo "✓ Using previous .deb extraction: $CLAUDE_WORK_DIR"
+    else
+        echo "  → Extracting $CLAUDE_DEB_FILE..."
+        rm -rf "$CLAUDE_WORK_DIR"
+        mkdir -p "$CLAUDE_WORK_DIR"
+        case "$CLAUDE_DEB_FILE" in
+            /*) DEB_ABS="$CLAUDE_DEB_FILE" ;;
+            *) DEB_ABS="$(pwd)/$CLAUDE_DEB_FILE" ;;
+        esac
+        (cd "$CLAUDE_WORK_DIR" && ar x "$DEB_ABS")
+        DATA_TAR="$(ls "$CLAUDE_WORK_DIR"/data.tar.* 2>/dev/null | head -1)"
+        if [ -z "$DATA_TAR" ]; then
+            echo "❌ Error: no data.tar.* found in $CLAUDE_DEB_FILE"
+            ls "$CLAUDE_WORK_DIR"
+            exit 1
+        fi
+        tar -xf "$DATA_TAR" -C "$CLAUDE_WORK_DIR"
     fi
-    tar -xf "$DATA_TAR" -C "$CLAUDE_WORK_DIR"
 
     if [ -z "$CLAUDE_ASAR" ]; then
         CLAUDE_ASAR="$(find "$CLAUDE_WORK_DIR" -name app.asar | head -1)"
@@ -152,15 +164,29 @@ fi
 echo "✓ app.asar: $CLAUDE_ASAR"
 echo "✓ icon: $CLAUDE_ICON"
 CLAUDE_ASAR_UNPACKED="$(dirname "$CLAUDE_ASAR")/app.asar.unpacked"
+# Full app tree shipped by the .deb (its own Electron + resources dir with
+# locales, tray icons, cowork helpers). Empty for the legacy source layout.
+CLAUDE_APP_DIR=""
+if [ -n "${CLAUDE_WORK_DIR:-}" ] && [ -d "$CLAUDE_WORK_DIR/usr/lib" ]; then
+    _res_dir="$(dirname "$CLAUDE_ASAR")"
+    CLAUDE_APP_DIR="$(dirname "$_res_dir")"
+    if [ ! -x "$CLAUDE_APP_DIR/claude-desktop" ]; then
+        CLAUDE_APP_DIR=""
+    fi
+fi
+if [ -n "$CLAUDE_APP_DIR" ]; then
+    echo "✓ app tree: $CLAUDE_APP_DIR ($(cat "$CLAUDE_APP_DIR/version" 2>/dev/null || echo "electron version unknown"))"
+fi
 
 # Sources are valid — now it is safe to reset the build directory
 rm -rf "$BUILD_DIR"
 
-# Download Electron if not already present
+# Legacy layout only: the .deb already bundles its own Electron.
+if [ -z "$CLAUDE_APP_DIR" ]; then
 ELECTRON_FILE="electron-v${ELECTRON_VERSION}-linux-x64.zip"
 if [ ! -f "$ELECTRON_FILE" ]; then
     echo ""
-    echo "⬇️  Downloading Electron ${ELECTRON_VERSION}..."
+    echo "⬇️  Downloading Electron ${ELECTRON_VERSION} (legacy layout fallback)..."
     wget -q --show-progress "https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/${ELECTRON_FILE}"
     if [ $? -ne 0 ]; then
         echo "❌ Failed to download Electron"
@@ -168,6 +194,7 @@ if [ ! -f "$ELECTRON_FILE" ]; then
     fi
 else
     echo "✓ Electron ${ELECTRON_VERSION} already downloaded"
+fi
 fi
 
 echo ""
@@ -192,16 +219,24 @@ mkdir -p "$BUILD_DIR/files/share/applications"
 mkdir -p "$BUILD_DIR/files/share/icons/hicolor/256x256/apps"
 mkdir -p "$BUILD_DIR/files/share/metainfo"
 
-# Extract Electron
-echo "  → Extracting Electron..."
-unzip -q "$ELECTRON_FILE" -d "$BUILD_DIR/files/lib/claude-desktop/"
-
-# Copy app.asar
-echo "  → Copying app.asar..."
-cp "$CLAUDE_ASAR" "$BUILD_DIR/files/lib/claude-desktop/resources/"
-if [ -d "$CLAUDE_ASAR_UNPACKED" ]; then
-    echo "  → Copying app.asar.unpacked/..."
-    cp -a "$CLAUDE_ASAR_UNPACKED" "$BUILD_DIR/files/lib/claude-desktop/resources/"
+# Install the application tree.
+# .deb layout: copy everything verbatim — its own Electron binary plus the
+# full resources/ dir (app.asar, app.asar.unpacked, locales, tray icons,
+# cowork helpers). Running a mismatched Electron or a bare app.asar gives a
+# black window (e.g. setBorderRadius missing on old Electron, ENOENT i18n).
+if [ -n "$CLAUDE_APP_DIR" ]; then
+    echo "  → Copying app tree from .deb (Electron $(cat "$CLAUDE_APP_DIR/version" 2>/dev/null || echo unknown))..."
+    cp -a "$CLAUDE_APP_DIR/." "$BUILD_DIR/files/lib/claude-desktop/"
+else
+    # Legacy layout fallback: old separate-Electron assembly.
+    echo "  → Extracting Electron (legacy layout)..."
+    unzip -q "$ELECTRON_FILE" -d "$BUILD_DIR/files/lib/claude-desktop/"
+    echo "  → Copying app.asar..."
+    cp "$CLAUDE_ASAR" "$BUILD_DIR/files/lib/claude-desktop/resources/"
+    if [ -d "$CLAUDE_ASAR_UNPACKED" ]; then
+        echo "  → Copying app.asar.unpacked/..."
+        cp -a "$CLAUDE_ASAR_UNPACKED" "$BUILD_DIR/files/lib/claude-desktop/resources/"
+    fi
 fi
 
 # Copy icon
@@ -209,13 +244,22 @@ echo "  → Copying icon..."
 cp "$CLAUDE_ICON" \
    "$BUILD_DIR/files/share/icons/hicolor/256x256/apps/${APP_ID}.png"
 
-# Create launcher script
+# Create launcher script (matches upstream: run the co-located binary, which
+# auto-loads its co-located resources/app.asar — never pass an app path)
 echo "  → Creating launcher..."
-cat > "$BUILD_DIR/files/bin/claude-desktop" << 'EOF'
+if [ -x "$BUILD_DIR/files/lib/claude-desktop/claude-desktop" ]; then
+    cat > "$BUILD_DIR/files/bin/claude-desktop" << 'EOF'
+#!/bin/sh
+export TMPDIR="$XDG_RUNTIME_DIR/app/$FLATPAK_ID"
+exec zypak-wrapper /app/lib/claude-desktop/claude-desktop "$@"
+EOF
+else
+    cat > "$BUILD_DIR/files/bin/claude-desktop" << 'EOF'
 #!/bin/sh
 export TMPDIR="$XDG_RUNTIME_DIR/app/$FLATPAK_ID"
 exec zypak-wrapper /app/lib/claude-desktop/electron /app/lib/claude-desktop/resources/app.asar "$@"
 EOF
+fi
 chmod +x "$BUILD_DIR/files/bin/claude-desktop"
 
 # Copy desktop file
