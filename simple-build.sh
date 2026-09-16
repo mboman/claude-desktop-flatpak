@@ -249,7 +249,11 @@ flatpak build-finish "$BUILD_DIR" \
 echo "📤 Exporting to repository..."
 rm -rf repo
 mkdir -p repo
-flatpak build-export repo "$BUILD_DIR"
+# Local throwaway repo on a nearly-full disk: disable OSTree's
+# min-free-space guard (system/user flatpak repos are untouched).
+ostree init --repo=repo --mode=archive-z2
+ostree config --repo=repo set core.min-free-space-percent 0
+flatpak build-export --disable-fsync repo "$BUILD_DIR"
 
 # Create bundle
 echo "🎁 Creating bundle..."
