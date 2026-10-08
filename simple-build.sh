@@ -198,6 +198,12 @@ fi
 fi
 
 echo ""
+# Garante o SDK (necessário para flatpak build-init)
+if ! flatpak info org.freedesktop.Sdk//${RUNTIME_VERSION} &> /dev/null; then
+    echo "Installing Sdk ${RUNTIME_VERSION}..."
+    flatpak install -y flathub org.freedesktop.Sdk//${RUNTIME_VERSION}
+fi
+
 echo "📦 Initializing flatpak..."
 
 # Initialize the build directory
@@ -205,12 +211,14 @@ flatpak build-init "$BUILD_DIR" \
     ${APP_ID} \
     org.freedesktop.Sdk \
     org.freedesktop.Platform \
-    ${RUNTIME_VERSION} \
-    --base=org.electronjs.Electron2.BaseApp \
-    --base-version=${RUNTIME_VERSION}
+    ${RUNTIME_VERSION}
 
 echo ""
 echo "📁 Setting up application files..."
+
+# Mescla o BaseApp manualmente (contorna o lsetxattr do --base)
+BASE_LOC="$(flatpak info --show-location org.electronjs.Electron2.BaseApp//${RUNTIME_VERSION})"
+cp -a --no-preserve=xattr,context "$BASE_LOC/files/." "$BUILD_DIR/files/"
 
 # Create directory structure
 mkdir -p "$BUILD_DIR/files/lib/claude-desktop"
